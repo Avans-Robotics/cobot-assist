@@ -1,0 +1,320 @@
+# --- track hooks: Festo track through its URCap ---
+# Replaces the simulated track hooks of plate2dxf_sand.script (scripts/make_robot_program.py
+# --track). For a UR10e on a Festo linear track that is driven by a URCap. The program must
+# run on an installation that has the URCap and the Modbus signals "trackpos" (position,
+# whole mm) and "Track_STS_1" (status word). For another track, write the same five hooks:
+# p2d_track_start, p2d_track_move, p2d_track_ready, p2d_trackpos and p2d_track_lag
+# (docs/robot-program.md).
+#
+# The URCap takes one text command per line on a local socket,
+#   <Move|Enable|Home>|<position, 0.001 mm>|<speed, %>|<Custom|Enable|Home>|Absolute|false
+# and answers with a status byte when the command is done: 1 done, 2 drive communication
+# timed out, 3 server timed out, 4 movement interrupted, 5 drive in error. A thread sends the
+# command and waits for the answer, so the main program can move the arm meanwhile.
+# Speed: 100 % is taken as p2d_festo_full_mm_s. UNVERIFIED: time a move and correct it.
+#
+# Rules this client keeps:
+# - Position and speed are whole numbers and a line has exactly six fields.
+# - Never start a move while one runs: the program waits for every move it starts.
+# - A fresh connection per command.
+# - An answer can be left over from an earlier command: p2d_festo_preflight and the end of a
+#   homing clear it with a "Get Position" line before the next command.
+# - "Track_STS_1" reads 0 when the link to the drive is dead: checked before anything moves.
+p2d_festo_host = "localhost"
+p2d_festo_port = 59898
+p2d_festo_full_mm_s = 215.0   # track speed at "100 %" (estimated, not timed yet)
+p2d_festo_mode = "Variable"   # speed from the command ("Custom": the drive's own setting)
+p2d_festo_cmd = ""            # command waiting for the thread
+p2d_festo_busy = False        # a command is running
+p2d_festo_error = 0           # status byte of a command that failed (9: no socket)
+p2d_festo_on = False
+p2d_festo_thread_id = 0
+p2d_festo_watch_id = 0
+p2d_festo_interval_s = 0.0    # how often "trackpos" changes while the track moves (measured)
+p2d_festo_last_mm = -1000000.0
+p2d_festo_since_s = 0.0
+p2d_festo_target_mm = 0.0      # where the last Move goes
+p2d_festo_tol_mm = 2.0         # ready: the answer came and "trackpos" stayed this close to the
+p2d_festo_settle_s = 0.3       # target for this long (a standing drive may flicker a whole mm)
+p2d_festo_near_s = 0.0         # how long "trackpos" has been near the target
+p2d_festo_hz = 125             # poll rate of "trackpos" and "Track_STS_1":
+                               # each poll adds up to 1/hz to the age of the position the arm's
+                               # sidesteps follow (URSim: 20 Hz put the tool 8 mm off the plan)
+p2d_festo_home_s = 600.0       # longest homing: the whole track at about 10 mm/s
+p2d_festo_fix = "Fix, no program running: in the track's installation screen Disconnect, wait 10 s, Connect. Still stopped: repeat once. Never Connect alone."
+
+# Sends each command and waits for its answer (a socket read blocks: URSim 5.10, also with
+# timeout 0), while the main program moves the arm.
+thread p2d_festo_thread():
+  while True:
+    if p2d_festo_cmd != "":
+      cmd = p2d_festo_cmd
+      global p2d_festo_cmd = ""
+      socket_close("p2d_festo")
+      ok = socket_open(p2d_festo_host, p2d_festo_port, "p2d_festo")
+      if ok:
+        ok = socket_send_string(cmd, "p2d_festo")
+        socket_send_line("", "p2d_festo")
+      end
+      if not ok:
+        global p2d_festo_error = 9
+        global p2d_festo_busy = False
+      end
+    elif p2d_festo_busy:
+      rv = socket_read_byte_list(3, "p2d_festo", 0.05)
+      if rv[0] > 0:
+        if rv[1] != 1:
+          global p2d_festo_error = rv[1]
+        end
+        global p2d_festo_busy = False
+        socket_close("p2d_festo")
+      end
+    end
+    sync()
+  end
+end
+
+# Once per control cycle: how often "trackpos" changes while the track moves, how long it has
+# been near the target, and the position
+# on output float register p2d_reg (for logging over RTDE).
+thread p2d_festo_watch():
+  while True:
+    x = modbus_get_signal_status("trackpos")
+    global p2d_festo_since_s = p2d_festo_since_s + get_steptime()
+    if x != p2d_festo_last_mm:
+      # measured while the track runs to its target (not on the URCap's answer: it may come
+      # before the track stops)
+      if norm(x - p2d_festo_target_mm) > p2d_festo_tol_mm and p2d_festo_since_s < 0.5:
+        global p2d_festo_interval_s = 0.8 * p2d_festo_interval_s + 0.2 * p2d_festo_since_s
+      end
+      global p2d_festo_last_mm = x
+      global p2d_festo_since_s = 0
+    end
+    if norm(x - p2d_festo_target_mm) <= p2d_festo_tol_mm:
+      global p2d_festo_near_s = p2d_festo_near_s + get_steptime()
+    else:
+      global p2d_festo_near_s = 0
+    end
+    write_output_float_register(p2d_reg, x)
+    sync()
+  end
+end
+
+# Wait for the command the thread runs, at most limit_s; then stop the program.
+def p2d_festo_wait(limit_s, what):
+  waited = 0
+  while p2d_festo_busy:
+    if waited > limit_s:
+      p2d_fail(str_cat(str_cat("Festo track: no answer to ", what), ": check the track's URCap in the installation"))
+    end
+    sync()
+    waited = waited + get_steptime()
+  end
+  p2d_festo_check()
+end
+
+# Hand a command to the thread: what = "Move", "Enable" or "Home".
+def p2d_festo_send(what, pos_mm, speed_mm_s, mode):
+  p2d_festo_threads()
+  if p2d_festo_busy:
+    p2d_fail(str_cat(str_cat("Festo track: ", what), " sent while a command runs (program error)"))
+  end
+  pct = 100 * speed_mm_s / p2d_festo_full_mm_s
+  if pct > 100:
+    pct = 100
+  end
+  if pct < 1:
+    pct = 1
+  end
+  pct = floor(pct + 0.5)  # whole percent only
+  cmd = str_cat(str_cat(what, "|"), to_str(floor(pos_mm * 1000 + 0.5)))
+  cmd = str_cat(str_cat(cmd, "|"), to_str(pct))
+  cmd = str_cat(str_cat(str_cat(cmd, "|"), mode), "|Absolute|false")
+  p2d_festo_put(cmd)
+end
+
+def p2d_festo_put(cmd):
+  global p2d_festo_error = 0
+  global p2d_festo_busy = True
+  global p2d_festo_cmd = cmd
+end
+
+def p2d_festo_threads():
+  if not p2d_festo_on:
+    global p2d_festo_on = True
+    global p2d_festo_thread_id = run p2d_festo_thread()
+    global p2d_festo_watch_id = run p2d_festo_watch()
+  end
+end
+
+# Clear an answer left over in the URCap (it answers a "true" line at once and empties its
+# status) and prove its command server serves. Away from the plate only (p2d_fail).
+def p2d_festo_flush():
+  p2d_festo_threads()
+  p2d_festo_put("Get Position|0|0|Get|Absolute|true")
+  waited = 0
+  while p2d_festo_busy:
+    if waited > 3:
+      p2d_fail(str_cat("The track's URCap does not answer. ", p2d_festo_fix))
+    end
+    sync()
+    waited = waited + get_steptime()
+  end
+  if p2d_festo_error != 0:
+    p2d_festo_check()
+  end
+  sleep(0.3)  # the URCap takes a command from its queue every 0.15 s
+end
+
+# Before the first command: the URCap's command server serves, its link to the drive carries
+# data, and the drive can be enabled. Nothing has moved yet: each failure stops with its cause.
+def p2d_festo_preflight():
+  modbus_set_signal_update_frequency("trackpos", p2d_festo_hz)
+  modbus_set_signal_update_frequency("Track_STS_1", p2d_festo_hz)
+  p2d_festo_flush()
+  sts = modbus_get_signal_status("Track_STS_1")
+  if sts == 0:
+    p2d_fail(p2d_festo_why(2))
+  end
+  b = integer_to_binary_list(sts)
+  if not b[12]:
+    p2d_fail(p2d_festo_why(2))
+  end
+end
+
+# Wait at most limit_s until bit k of "Track_STS_1" is set, else stop with msg.
+def p2d_festo_await_bit(k, limit_s, msg):
+  waited = 0
+  b = integer_to_binary_list(modbus_get_signal_status("Track_STS_1"))
+  while not b[k]:
+    if waited > limit_s:
+      p2d_fail(msg)
+    end
+    sync()
+    waited = waited + get_steptime()
+    b = integer_to_binary_list(modbus_get_signal_status("Track_STS_1"))
+  end
+end
+
+# The cause of a failed command (status byte e, 9: no connection), from what the drive reports.
+def p2d_festo_why(e):
+  if e == 9:
+    return str_cat("The track's URCap is not running. ", p2d_festo_fix)
+  end
+  sts = modbus_get_signal_status("Track_STS_1")
+  if sts == 0:
+    return str_cat("The track's URCap gets no data from the drive. ", p2d_festo_fix)
+  end
+  b = integer_to_binary_list(sts)
+  if b[11]:
+    return "Festo drive in fault: see its web page. Enable clears it once the cause is gone."
+  end
+  if not b[12]:
+    return "Festo drive not ready to enable: no load supply or a safety stop (safety skin, emergency stop). Clear it, then Play."
+  end
+  if e == 2:
+    return str_cat("The drive did not answer in time. ", p2d_festo_fix)
+  end
+  if e == 3:
+    return "The track's URCap timed out (130 s)."
+  end
+  if e == 4:
+    return "Festo track: movement interrupted (the drive lost its enable or stopped short)."
+  end
+  return str_cat("Festo track error ", e)
+end
+
+# Stop the program on a Festo error (called from the main program, never from the thread):
+# away from the plate in place, on it with a lift-off (p2d_abort).
+def p2d_festo_check():
+  if p2d_festo_error != 0:
+    e = p2d_festo_error
+    global p2d_festo_error = 0
+    p2d_abort(p2d_festo_why(e))
+  end
+end
+
+# Make the track ready to move: enable the drive and home it when it is not homed.
+# Homing moves the track: the operator is asked first. Call
+# once, before the first scan.
+def p2d_track_start():
+  p2d_festo_preflight()
+  p2d_festo_send("Enable", 100, 0.2 * p2d_festo_full_mm_s, "Enable")
+  p2d_festo_wait(15, "Enable")
+  p2d_festo_await_bit(8, 2, "The track's URCap answered Enable, but Track_STS_1 does not show it: its link to the robot is frozen. Disconnect, wait 10 s, Connect.")
+  sleep(0.5)
+  sts = integer_to_binary_list(modbus_get_signal_status("Track_STS_1"))
+  if not sts[7]:
+    if not p2d_auto_accept:  # URScript evaluates both sides of "and": ask in its own if
+      if not request_boolean_from_primary_client("The track is not homed. Home it now? The track will move (several minutes from far away): do not stop the program meanwhile."):
+        p2d_fail("track not homed")
+      end
+    end
+    p2d_festo_send("Home", 100, 0.2 * p2d_festo_full_mm_s, "Home")
+    p2d_festo_home_wait()
+  end
+end
+
+# Wait for a homing by the drive's own bits (REF set, MOV clear), up to p2d_festo_home_s. The
+# URCap answers 3 after 130 s while the drive homes on: that answer is not an error here (the
+# program keeps running, so the URCap does not abort the homing).
+def p2d_festo_home_wait():
+  waited = 0
+  while True:
+    if p2d_festo_error == 3:
+      global p2d_festo_error = 0
+    end
+    if p2d_festo_error != 0:
+      p2d_festo_check()
+    end
+    b = integer_to_binary_list(modbus_get_signal_status("Track_STS_1"))
+    if waited > 2 and b[7] and not b[4]:
+      break
+    end
+    if waited > p2d_festo_home_s:
+      p2d_fail("Festo track: homing did not finish in time")
+    end
+    sync()
+    waited = waited + get_steptime()
+  end
+  sleep(1.0)  # the URCap sets its own result after REF: clear it before the next command
+  waited = 0
+  while p2d_festo_busy:  # its answer, if it has not given one yet
+    if waited > 5:
+      break
+    end
+    sync()
+    waited = waited + get_steptime()
+  end
+  if p2d_festo_busy:
+    global p2d_festo_busy = False
+    global p2d_festo_cmd = ""
+  end
+  global p2d_festo_error = 0
+  p2d_festo_flush()
+end
+
+# Start moving the track to x_mm at speed_mm_s and return right away.
+def p2d_track_move(x_mm, speed_mm_s):
+  global p2d_festo_target_mm = x_mm
+  global p2d_festo_near_s = 0
+  p2d_festo_send("Move", x_mm, speed_mm_s, p2d_festo_mode)
+end
+
+# True when the track stands at its target: the URCap's answer alone is not enough (it
+# may come early).
+def p2d_track_ready():
+  p2d_festo_check()
+  return not p2d_festo_busy and p2d_festo_near_s >= p2d_festo_settle_s
+end
+
+# Track position now, mm (whole mm, a little behind the drive).
+def p2d_trackpos():
+  return modbus_get_signal_status("trackpos")
+end
+
+# How old p2d_trackpos() is, s.
+def p2d_track_lag():
+  return p2d_track_lag_s + 0.5 * p2d_festo_interval_s
+end
+# --- end of the track hooks ---

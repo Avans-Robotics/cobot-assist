@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plate2dxf"
+version = "0.1.0"
+description = "Scan a flat plate with a depth camera on a cobot: outline and holes as DXF/STEP, and a sanding path for the robot."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-only" }
+authors = [{ name = "Cobot Assist project" }]
+
+# Runtime dependencies.
+# NOTE: opencv-contrib-python (not opencv-python) is required for the cv2.aruco
+# ArucoDetector API used in Phase 3. Do not install both in the same env.
+dependencies = [
+    "numpy>=1.24",
+    "opencv-contrib-python>=4.7,<5",  # 5.1 fails in calibrateRobotWorldHandEye (cobot/handeye.py)
+    "ezdxf>=1.1",
+    "scipy>=1.10",   # least-squares sheet/pose solver (Phase 6)
+]
+
+[project.optional-dependencies]
+# Real RealSense D435 capture backend. Not available/needed on machines without
+# the camera; the pipeline runs fully on image files without it.
+realsense = ["pyrealsense2>=2.54"]
+# UR robot control over RTDE (Phase 8b: the PC drives the robot sweep).
+# 1.6.5 is broken on PolyScope 5.11: getForwardKinematics(q, tcp) hangs and
+# getForwardKinematics(q) returns a wrong position. 1.5.9 checked on URSim 5.11.
+robot = ["ur_rtde>=1.5,<1.6"]
+# Desktop GUI (Phase 7).
+gui = ["PySide6>=6.6"]
+# Printable marker-board generation (make_markers PDF output). PNG + board.json
+# need no extra; only the printable sheet uses matplotlib.
+markers = ["matplotlib>=3.6"]
+# STEP export (R3.7): OpenCASCADE bindings. Heavy (~150 MB incl. vtk), so optional;
+# without it the STEP export buttons/flag are disabled with an install hint.
+step = ["cadquery-ocp>=7.8"]
+# Developer tooling.
+dev = [
+    "pytest>=7.4",
+    "pytest-cov>=4.1",
+    "pytest-qt>=4.2",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+plate2dxf-hello-camera = "plate2dxf.cli.hello_camera:main"
+plate2dxf-two-shot = "plate2dxf.cli.two_shot:main"
+plate2dxf-run = "plate2dxf.cli.run_pipeline:main"
+plate2dxf-make-markers = "plate2dxf.cli.make_markers:main"
+plate2dxf-gui = "plate2dxf.app.run:main"
+plate2dxf-sweep = "plate2dxf.cli.sweep:main"
+plate2dxf-scan-server = "plate2dxf.cli.scan_server:main"
+plate2dxf-depth-report = "plate2dxf.cli.depth_report:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["B008"]

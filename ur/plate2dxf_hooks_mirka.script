@@ -1,0 +1,56 @@
+# --- mirka hooks: Mirka sander through its URCap ---
+# Replaces the logging Mirka hooks of plate2dxf_sand.script (scripts/make_robot_program.py
+# --mirka). Drives the Mirka Controller URCap's daemon on 127.0.0.1:40464 over XML-RPC. The
+# program must run on an installation where the URCap and its daemon are set up, with the
+# same inputs and outputs: set the numbers below to your own cell.
+#
+# On: dust extraction on, speed set, tool started; the program stops when the daemon refuses.
+# Off: tool stopped, dust extraction off. A thread stops the tool when the stop input goes
+# low. On our cell the URCap stopped the tool by itself when the program stopped or paused
+# (checked in the air, 2026-12-08): check it on yours before sanding.
+p2d_mirka_url = "http://127.0.0.1:40464/RPC2"
+p2d_mirka_rpm = 6500.0        # sanding speed of the disc
+p2d_mirka_rpm_ao = 0          # analog output of the speed: (rpm - 4000) / 6000
+p2d_mirka_extract_do = 3      # digital output of the dust extraction
+p2d_mirka_stop_di = 2         # digital input: low stops the tool
+p2d_mirka_daemon = rpc_factory("xmlrpc", p2d_mirka_url)
+p2d_mirka_guard_on = False
+p2d_mirka_guard_id = 0
+
+thread p2d_mirka_guard():
+  while True:
+    if p2d_mirka_running and not get_standard_digital_in(p2d_mirka_stop_di):
+      p2d_mirka_daemon.send_stop_tool()
+      global p2d_mirka_running = False
+      textmsg("plate2dxf: Mirka stopped by its stop input")
+    end
+    sleep(0.1)
+  end
+end
+
+def p2d_mirka_on():
+  if not p2d_mirka_guard_on:
+    global p2d_mirka_guard_on = True
+    global p2d_mirka_guard_id = run p2d_mirka_guard()
+  end
+  set_standard_digital_out(p2d_mirka_extract_do, True)
+  set_standard_analog_out(p2d_mirka_rpm_ao, (p2d_mirka_rpm - 4000) / 6000)
+  if not p2d_mirka_daemon.send_start_tool(""):
+    set_standard_digital_out(p2d_mirka_extract_do, False)
+    p2d_abort("The Mirka did not start: check the Mirka Controller in the installation")
+  end
+  if not p2d_mirka_daemon.hasReachedSpeedSetPoint():
+    textmsg("plate2dxf: the Mirka did not reach its speed in time")
+  end
+  textmsg("plate2dxf: Mirka on")
+end
+
+def p2d_mirka_off():
+  ok = p2d_mirka_daemon.send_stop_tool()
+  set_standard_digital_out(p2d_mirka_extract_do, False)
+  if not ok:
+    popup("The Mirka did not confirm the stop: check it is not running", "plate2dxf", error=True)
+  end
+  textmsg("plate2dxf: Mirka off")
+end
+# --- end of the mirka hooks ---

@@ -1,0 +1,783 @@
+# plate2dxf sanding library (docs/robot-design.md).
+#
+# Load this file with a Script node (type File) in BeforeStart of the programs
+# plate2dxf_calib and plate2dxf_sand (docs/robot-program.md). It contains the calls to the
+# PC, the track and Mirka hooks, the checks and the sanding moves.
+#
+# Units: mm, mm/s and N in the calls; URScript poses are in m and rad.
+# Table frame: origin at the centre of the reference marker, x along the
+# track, y across, z into the table. A table point (x, y) at height h above the table is
+#   pose_trans(p2d_table, p[(x - p2d_track_dir * (trackpos - p2d_track_ref_mm)) / 1000, y / 1000, -h / 1000, 0, 0, p2d_tool_rz])
+#
+# Calls the program makes (in this order):
+#   p2d_check_params(speed_mm_s, force_n, passes)  operator inputs and settings, before moving
+#   p2d_begin(kind)  p2d_capture(name)  p2d_process(thickness_mm)    one sweep, per scan
+#   p2d_check_path(speed_mm_s, force_n, passes)  halts naming the first waypoint it cannot reach
+#   p2d_accept(result)                           operator confirms the plan (plot on the PC)
+#   p2d_sand_path(speed_mm_s, force_n, passes)   lands, sands the path passes times, lifts off
+# Anything that goes wrong stops the program with an error pop-up (p2d_fail).
+
+p2d_lib_version = 4        # 2: plate top from the PC (depth scan, Phase 9a); 3: sand mode
+                           # with contact detection, PC watchdog, Mirka hooks (Phase 9c); 4: a
+                           # coverage path run by the arm with movep, passes, track parked
+
+# ---------------------------------------------------------------- configuration --
+# Edit the values here, or override any of them with Assignment nodes after the Script
+# node (e.g. p2d_table = Table): every value is read when a call needs it.
+
+p2d_url = "http://192.168.1.10:50000/RPC2"  # scan server on the PC
+p2d_use_track = False      # True: the Festo track parks the arm over the plate's middle before
+                           # it sands (p2d_arm_x_mm); False: the track is not moved
+p2d_track_dir = 1          # +1: a larger trackpos moves the robot towards larger table x, else -1
+                           # (p2d_load_table sets it to 1: the PC's table x runs along the track)
+p2d_track_ref_mm = 0.0     # track position at which p2d_table holds (p2d_load_table sets it)
+p2d_track_min_mm = 0.0     # track range the park position may use (track mode)
+p2d_track_max_mm = 0.0
+p2d_track_margin_s = 15.0  # a track move may take this much longer than distance / speed
+p2d_track_lag_s = 0.0      # how old the track position is when the program reads it, beyond
+                           # what the hooks measure: the arm starts its sidesteps this much earlier
+p2d_arm_x_mm = 0.0         # track mode: table x of the tool at track position p2d_track_ref_mm;
+                           # the track parks the plate's middle here (p2d_keep_wrist sets it)
+p2d_table = p[0, 0, 0, 0, 0, 0]  # table plane taught on the reference marker (z into the
+                           # table); assign the plane feature after this node: p2d_table = Table
+p2d_sand_q = [0, 0, 0, 0, 0, 0]  # optional: taught joint positions above the plate (elbow
+                           # up, tool down); the checks and the first move use the arm
+                           # configuration nearest to it. All zero: not taught
+p2d_tool_rz = 0.0          # tool rotation about the table z (rad)
+p2d_pot_mm = 100.0         # pot height: table to the bottom of the plate (0: plate on the table)
+p2d_disc_mm = 150.0        # sanding disc diameter
+p2d_overhang_mm = 60.0     # how far the disc may stick out over an edge or a hole
+p2d_step_mm = 50.0         # maximum distance between rows
+p2d_min_hole_mm = 50.0     # holes smaller than this are sanded over
+p2d_safe_mm = 100.0        # travel height above the plate top
+p2d_land_deg = 30.0        # landing and lift-off: angle to the plate
+p2d_land_mm = 60.0         # landing and lift-off: length of the diagonal move
+p2d_touch_mm = 30.0        # sand mode: the landing ends this far above the measured top, then
+p2d_contact_mm_s = 20.0    # the disc goes down this fast until it touches (guarded move)
+p2d_contact_extra_mm = 25.0  # no contact this far below the measured top: lift off and stop
+p2d_contact_n = 10.0       # contact: the force sensor (zeroed in the air) reads this much for
+                           # 3 cycles (UR10e force precision 5 N: lower gives false contacts)
+p2d_spin_land = False      # sand mode: after the touch (Mirka off) the disc goes back up the
+                           # diagonal, the Mirka starts, and the spinning disc lands on the
+                           # diagonal, then force mode; False: force mode, Mirka on standing
+p2d_spin_lift = False      # sand mode: the Mirka spins on the diagonal lift-off, off at its top
+p2d_contact_sim_mm = -1.0  # simulator only: contact this far below the landing (URSim has no
+                           # plate to touch); -1: off
+p2d_contact_h_mm = -1.0    # height of the last contact above the table (set while sanding)
+p2d_rpc_timeout_s = 5.0    # on the plate, a fetch the PC has not answered after this: Mirka off,
+                           # program stopped (URScript has no XML-RPC timeout of its own)
+p2d_vacuum_do = -1         # digital output of the vacuum pots, switched on by p2d_vacuum_on
+                           # -1: none
+p2d_sand = False           # False = hover mode: no force mode, no Mirka, the tool runs the rows
+                           # p2d_hover_mm above the plate. Use it for every first test on an arm.
+p2d_hover_mm = 20.0        # at least 5
+p2d_max_speed_mm_s = 100.0 # highest sanding speed the operator may enter (and
+                           # the highest track speed)
+p2d_max_force_n = 40.0     # highest force the operator may enter
+p2d_max_passes = 5         # most passes over the whole plate the operator may enter
+p2d_max_top_mm = 400.0     # a plate top further above the table than this is not believed
+p2d_auto_accept = False    # True skips the Accept question (simulator tests only)
+p2d_travel_mm_s = 100.0    # speed at travel height (arm and track, see p2d_max_speed_mm_s)
+p2d_acc = 1.2              # m/s^2, all linear moves
+p2d_joint_speed = 0.5      # rad/s and rad/s^2 of the first move to the plate (MoveJ)
+p2d_joint_acc = 0.8
+p2d_reg = 40               # output integer register p2d_reg: state (p2d_set_state); output
+                           # float register p2d_reg: track position (simulated track)
+
+p2d_top_mm = 0.0           # plate top above the table, from the PC after a plate scan
+p2d_pc_frame = False       # p2d_table came from the PC (p2d_load_table): rows along the track
+p2d_track_known = False    # the PC knows the track direction
+p2d_park_mm = 0.0          # track position while sanding (set by p2d_check_path)
+p2d_rpc_url = p2d_url
+p2d_rpc = rpc_factory("xmlrpc", p2d_rpc_url)
+
+# ------------------------------------------------------------------------ hooks --
+# Festo track and Mirka. As delivered they simulate the track (a thread moves
+# p2d_sim_track_mm at the commanded speed and publishes it on output float register
+# p2d_reg) and only log the Mirka. For a Festo track the track part below is replaced by
+# ur/plate2dxf_hooks_festo.script (scripts/make_robot_program.py --track does it): the four
+# track hooks always come together, a mix of real and simulated ones moves the arm against a
+# track that does not move.
+
+# --- track hooks: simulation ---
+p2d_sim_on = False
+p2d_sim_track_mm = 0.0
+p2d_sim_target_mm = 0.0
+p2d_sim_speed = 0.0
+p2d_sim_thread = 0
+
+thread p2d_sim_track():
+  while True:
+    d = p2d_sim_target_mm - p2d_sim_track_mm
+    s = p2d_sim_speed * get_steptime()
+    if norm(d) <= s:
+      global p2d_sim_track_mm = p2d_sim_target_mm
+    elif d > 0:
+      global p2d_sim_track_mm = p2d_sim_track_mm + s
+    else:
+      global p2d_sim_track_mm = p2d_sim_track_mm - s
+    end
+    write_output_float_register(p2d_reg, p2d_sim_track_mm)
+    sync()
+  end
+end
+
+# Start the simulated track at p2d_track_ref_mm on first use.
+def p2d_sim_start():
+  if not p2d_sim_on:
+    global p2d_sim_on = True
+    global p2d_sim_track_mm = p2d_track_ref_mm
+    global p2d_sim_target_mm = p2d_track_ref_mm
+    global p2d_sim_thread = run p2d_sim_track()
+  end
+end
+# Make the track ready to move (the real one: enable, home). Call once, before the first scan.
+def p2d_track_start():
+  p2d_sim_start()
+end
+
+# Start moving the track to x_mm at speed_mm_s and return right away.
+def p2d_track_move(x_mm, speed_mm_s):
+  p2d_sim_start()
+  global p2d_sim_speed = speed_mm_s
+  global p2d_sim_target_mm = x_mm
+end
+
+# True when the track stands at its target.
+def p2d_track_ready():
+  return norm(p2d_trackpos() - p2d_sim_target_mm) <= 0.1
+end
+
+# Track position now, mm.
+def p2d_trackpos():
+  p2d_sim_start()
+  return p2d_sim_track_mm
+end
+
+# How old p2d_trackpos() is, s.
+def p2d_track_lag():
+  return p2d_track_lag_s
+end
+# --- end of the track hooks ---
+
+p2d_mirka_running = False  # the tool runs (p2d_tool_on / p2d_tool_off)
+
+# --- mirka hooks: simulation ---
+# Start and stop the sanding tool. As delivered they only log; for a real Mirka the section
+# is replaced by ur/plate2dxf_hooks_mirka.script (scripts/make_robot_program.py --mirka).
+def p2d_mirka_on():
+  textmsg("plate2dxf: Mirka on")
+end
+
+def p2d_mirka_off():
+  textmsg("plate2dxf: Mirka off")
+end
+# --- end of the mirka hooks ---
+
+def p2d_tool_on():
+  global p2d_mirka_running = True
+  p2d_mirka_on()
+end
+
+def p2d_tool_off():
+  if p2d_mirka_running:
+    p2d_mirka_off()
+    global p2d_mirka_running = False
+  end
+end
+
+# Vacuum pots on (p2d_vacuum_do >= 0). The output keeps its state when the program stops.
+def p2d_vacuum_on():
+  if p2d_vacuum_do >= 0:
+    set_standard_digital_out(p2d_vacuum_do, True)
+  end
+end
+
+# ------------------------------------------------------------------------- scan --
+
+# Stop the program with an error pop-up.
+def p2d_fail(msg):
+  p2d_tool_off()
+  textmsg("plate2dxf: halt: ", msg)
+  popup(msg, "plate2dxf", error=True)
+  halt
+end
+
+# The PC watchdog: while the tool is on the plate, a path fetch that takes longer than
+# p2d_rpc_timeout_s stops the Mirka and the program (the main thread is stuck in the call).
+p2d_rpc_waiting = False
+p2d_rpc_waited_s = 0.0
+p2d_watchdog_on = False
+p2d_watchdog_id = 0
+
+thread p2d_watchdog():
+  while True:
+    if p2d_rpc_waiting:
+      global p2d_rpc_waited_s = p2d_rpc_waited_s + get_steptime()
+      if p2d_rpc_waited_s > p2d_rpc_timeout_s:
+        p2d_tool_off()
+        textmsg("plate2dxf: halt: the PC did not answer a path fetch in time")
+        popup("The PC did not answer in time: Mirka off, program stopped. Lift the tool by hand (Move tab).", "plate2dxf", error=True)
+        halt
+      end
+    end
+    sync()
+  end
+end
+
+# Waypoints from k of the path run passes times, from the PC under the watchdog: at most 120
+# x, y, blend, code, ending where the arm stands still anyway (the PC splits them there).
+def p2d_fetch_path(k, passes):
+  if not p2d_watchdog_on:
+    global p2d_watchdog_on = True
+    global p2d_watchdog_id = run p2d_watchdog()
+  end
+  global p2d_rpc_waited_s = 0
+  global p2d_rpc_waiting = True
+  rv = p2d_rpc.waypoints(k, passes)
+  global p2d_rpc_waiting = False
+  return rv
+end
+
+def p2d_check(reply):
+  if reply != "OK":
+    p2d_fail(reply)
+  end
+end
+
+# (Re)connect when p2d_url changed after this file was loaded.
+def p2d_connect():
+  if p2d_url != p2d_rpc_url:
+    global p2d_rpc_url = p2d_url
+    global p2d_rpc = rpc_factory("xmlrpc", p2d_rpc_url)
+  end
+end
+
+# Start a sweep: kind = "calib", "empty" or "plate".
+def p2d_begin(kind):
+  p2d_connect()
+  p2d_set_state(0)
+  p2d_check(p2d_rpc.begin_scan(kind))
+end
+
+# Take a shot at this pose; the robot must stand still. name: as taught, e.g. "pose_00".
+def p2d_capture(name):
+  p2d_check(p2d_rpc.capture(name, get_actual_tool_flange_pose(), p2d_trackpos()))
+end
+
+# Finish the sweep (plate: outline, holes, DXF and the sanding path). Returns the PC's
+# "OK ..." text; anything else stops the program. The PC gives the plate top: measured
+# (depth method), or p2d_pot_mm + thickness_mm (markers method).
+def p2d_process(thickness_mm):
+  frame = 0
+  if p2d_pc_frame:
+    frame = 1
+  end
+  rv = p2d_rpc.process(thickness_mm, p2d_pot_mm, p2d_disc_mm, p2d_overhang_mm, p2d_step_mm, p2d_min_hole_mm, frame)
+  if str_find(rv, "OK") != 0:
+    p2d_fail(rv)
+  end
+  global p2d_top_mm = p2d_rpc.top()
+  return rv
+end
+
+# ------------------------------------------------------------------------ poses --
+
+# Pose in base of table point (x, y) at h mm above the table, with the track at track_mm.
+def p2d_pose_at(x_mm, y_mm, h_mm, track_mm):
+  return pose_trans(p2d_table, p[(x_mm - p2d_track_dir * (track_mm - p2d_track_ref_mm)) / 1000, y_mm / 1000, -h_mm / 1000, 0, 0, p2d_tool_rz])
+end
+
+# Same, with the track where it is now.
+def p2d_table_pose(x_mm, y_mm, h_mm):
+  return p2d_pose_at(x_mm, y_mm, h_mm, p2d_trackpos())
+end
+
+# Track position for working at table x: in track mode the tool stands at p2d_arm_x_mm.
+def p2d_track_for(x_mm):
+  if p2d_use_track:
+    return p2d_track_ref_mm + p2d_track_dir * (x_mm - p2d_arm_x_mm)
+  end
+  return p2d_trackpos()
+end
+
+# Move the track to x_mm and wait until it stands there (scan poses; not while sanding).
+def p2d_track_goto(x_mm, speed_mm_s):
+  d = x_mm - p2d_trackpos()
+  if norm(d) > 0.5:
+    p2d_track_move(x_mm, speed_mm_s)
+    p2d_track_wait(d, speed_mm_s)
+  end
+end
+
+# Height of the tool on the plate: hover height, or just above it before force mode.
+def p2d_work_mm():
+  if p2d_sand:
+    return p2d_top_mm + p2d_touch_mm
+  end
+  return p2d_top_mm + p2d_hover_mm
+end
+
+# Height of the tool along the path: in sand mode where the disc touched the plate at the
+# last landing (force mode then presses from there), else p2d_work_mm().
+def p2d_row_mm():
+  if p2d_sand and p2d_contact_h_mm >= 0:
+    return p2d_contact_h_mm
+  end
+  return p2d_work_mm()
+end
+
+# Landing and lift-off diagonal: length along the path and rise.
+def p2d_land_run():
+  return p2d_land_mm * cos(d2r(p2d_land_deg))
+end
+
+def p2d_land_rise():
+  return p2d_land_mm * sin(d2r(p2d_land_deg))
+end
+
+# True when p2d_sand_q was taught.
+def p2d_sand_q_taught():
+  return norm(p2d_sand_q) > 0
+end
+
+# State on output integer register p2d_reg: 0 travel, 1 landing, 2 on the plate, 3 lift-off.
+p2d_state = 0
+
+def p2d_set_state(s):
+  global p2d_state = s
+  write_output_integer_register(p2d_reg, s)
+end
+
+# ----------------------------------------------------------------------- checks --
+
+# Take the table frame from the PC: the hand-eye of the calib scan, so no plane is taught.
+# With a calibration that has shots at two or more track positions its x axis runs along the
+# track, and the track position it holds at comes along (p2d_load_track).
+def p2d_load_table():
+  rv = p2d_rpc.table()
+  if get_list_length(rv) != 6:
+    p2d_fail("The PC has no robot frame: calibrate with 3 or more poses, varying the wrist")
+  end
+  global p2d_table = p[rv[0], rv[1], rv[2], rv[3], rv[4], rv[5]]
+  global p2d_pc_frame = True
+  p2d_load_track()
+end
+
+# [track position the frame holds at, scale]; scale 0: direction not known, so the frame holds
+# only with the track where it stood during the calibration.
+def p2d_load_track():
+  rv = p2d_rpc.track()
+  if get_list_length(rv) >= 2:
+    global p2d_track_ref_mm = rv[0]
+    global p2d_track_dir = 1
+    global p2d_track_known = rv[1] > 0
+  end
+  if p2d_use_track and not p2d_track_known:
+    p2d_fail("The PC does not know the track direction: calibrate with shots at two track positions")
+  end
+end
+
+# Call with the arm above the plate in the configuration to sand in, tool down. The checks and
+# the first move then take the joint solution nearest to this one, and the wrist stays at this
+# angle: a camera cable on the wrist is not turned round. In track mode the track parks the
+# plate's middle at this place along the track (p2d_arm_x_mm).
+def p2d_keep_wrist():
+  global p2d_sand_q = get_actual_joint_positions()
+  rel = pose_trans(pose_inv(p2d_table), get_actual_tcp_pose())
+  global p2d_tool_rz = rel[5]
+  if p2d_use_track:
+    global p2d_arm_x_mm = rel[0] * 1000
+  end
+end
+
+# Operator inputs and settings: stop with a clear message before anything moves.
+def p2d_check_params(speed_mm_s, force_n, passes):
+  if speed_mm_s < 1 or speed_mm_s > p2d_max_speed_mm_s:
+    p2d_fail(str_cat(str_cat(str_cat("Speed ", speed_mm_s), " mm/s: enter 1 to "), str_cat(p2d_max_speed_mm_s, " mm/s")))
+  end
+  if force_n <= 0 or force_n > p2d_max_force_n:
+    p2d_fail(str_cat(str_cat(str_cat("Force ", force_n), " N: enter more than 0, at most "), str_cat(p2d_max_force_n, " N")))
+  end
+  if passes < 1 or passes > p2d_max_passes or passes != floor(passes):
+    p2d_fail(str_cat(str_cat(str_cat("Passes ", passes), ": enter a whole number from 1 to "), p2d_max_passes))
+  end
+  if not p2d_sand and p2d_hover_mm < 5:
+    p2d_fail("p2d_hover_mm must be at least 5 mm")
+  end
+  if p2d_safe_mm <= p2d_land_rise() + p2d_work_mm() - p2d_top_mm:
+    p2d_fail("p2d_safe_mm must be more than the landing rise plus the hover or touch height")
+  end
+  if p2d_top_mm < 0 or p2d_top_mm > p2d_max_top_mm:
+    p2d_fail(str_cat(str_cat("Plate top ", p2d_top_mm), " mm above the table is not believable: scan again"))
+  end
+  t = p2d_table
+  if norm([t[0], t[1], t[2], t[3], t[4], t[5]]) < 0.000001:
+    p2d_fail("p2d_table is not set: teach the table plane and assign it (p2d_table = Table)")
+  end
+  down = pose_trans(t, p[0, 0, 0.1, 0, 0, 0])
+  if down[2] - t[2] > -0.09:
+    p2d_fail("p2d_table z must point down into the table: check the taught plane")
+  end
+end
+
+# Stop unless the tool can reach table point (x, y) at h with the track at track_mm.
+def p2d_check_point(k, x_mm, y_mm, h_mm, track_mm):
+  p = p2d_pose_at(x_mm, y_mm, h_mm, track_mm)
+  ok = get_inverse_kin_has_solution(p)
+  if p2d_sand_q_taught():
+    ok = get_inverse_kin_has_solution(p, qnear=p2d_sand_q)
+  end
+  if not ok or not is_within_safety_limits(p):
+    msg = str_cat(str_cat("waypoint ", k), ": cannot reach x=")
+    msg = str_cat(str_cat(msg, floor(x_mm + 0.5)), " y=")
+    msg = str_cat(str_cat(msg, floor(y_mm + 0.5)), " h=")
+    p2d_fail(str_cat(msg, floor(h_mm + 0.5)))
+  end
+end
+
+# Waypoint k at (x, y): reach on the plate and at travel height, with the track parked.
+def p2d_check_xy(k, x_mm, y_mm):
+  t = p2d_park_mm
+  p2d_check_point(k, x_mm, y_mm, p2d_work_mm(), t)
+  p2d_check_point(k, x_mm, y_mm, p2d_top_mm + p2d_safe_mm, t)
+  if p2d_sand:  # the path runs where the disc touches: about the measured top
+    p2d_check_point(k, x_mm, y_mm, p2d_top_mm, t)
+  end
+  sync()
+end
+
+# The landing onto waypoint k at (x, y) coming along (ux, uy), d = -1, or the lift-off from it
+# going on along (ux, uy), d = 1: the far end of the diagonal, and above it at travel height
+# (as p2d_land and p2d_lift).
+def p2d_check_diagonal(k, x_mm, y_mm, ux, uy, d):
+  t = p2d_park_mm
+  x = x_mm + d * ux * p2d_land_run()
+  y = y_mm + d * uy * p2d_land_run()
+  p2d_check_point(k, x, y, p2d_work_mm() + p2d_land_rise(), t)
+  p2d_check_point(k, x, y, p2d_top_mm + p2d_safe_mm, t)
+  if p2d_sand and d < 0:  # the guarded move may go down to here looking for the plate
+    p2d_check_point(k, x_mm, y_mm, p2d_top_mm - p2d_contact_extra_mm, t)
+    if p2d_spin_land:  # the spinning landing starts the diagonal from the contact height
+      p2d_check_point(k, x, y, p2d_top_mm - p2d_contact_extra_mm + p2d_land_rise(), t)
+    end
+  end
+end
+
+# Unit vector from (xa, ya) to (xb, yb) in the table plane; [1, 0] for no move.
+def p2d_dir(xa, ya, xb, yb):
+  d = norm([xb - xa, yb - ya])
+  if d < 0.001:
+    return [1, 0]
+  end
+  return [(xb - xa) / d, (yb - ya) / d]
+end
+
+# Check one fetch of waypoints from k (as p2d_run_part runs it). last = [x, y, ux, uy, on]:
+# the waypoint before and the direction into it, on = 1 once a landing happened; the same
+# for the last waypoint of this fetch is returned, with the number fetched. Waypoints are
+# fetched inside a function: a URScript list cannot change its length, every call has its own.
+def p2d_check_part(k, passes, last):
+  rv = p2d_rpc.waypoints(k, passes)
+  m = floor(get_list_length(rv) / 4 + 0.5)
+  if m < 1:
+    p2d_fail("The PC has no plan any more (a new scan was started, or the server restarted)")
+  end
+  i = 0
+  while i < m:
+    x = rv[4 * i]
+    y = rv[4 * i + 1]
+    p2d_check_xy(k + i, x, y)
+    if rv[4 * i + 3] == 0:
+      if last[4] == 1:
+        p2d_check_diagonal(k + i - 1, last[0], last[1], last[2], last[3], 1)
+      end
+      u = [1, 0]
+      if i + 1 < m:
+        u = p2d_dir(x, y, rv[4 * i + 4], rv[4 * i + 5])
+      end
+      p2d_check_diagonal(k + i, x, y, u[0], u[1], -1)
+      last = [x, y, u[0], u[1], 1]
+    else:
+      u = p2d_dir(last[0], last[1], x, y)
+      last = [x, y, u[0], u[1], 1]
+    end
+    i = i + 1
+  end
+  return [last[0], last[1], last[2], last[3], last[4], m]
+end
+
+# Check the settings, park position and every waypoint of the path run passes times: each
+# point on the plate and at travel height, each landing and lift-off. Stops at the first
+# waypoint that fails.
+def p2d_check_path(speed_mm_s, force_n, passes):
+  p2d_connect()
+  p2d_set_state(0)
+  p2d_check_params(speed_mm_s, force_n, passes)
+  if p2d_pc_frame and not p2d_track_known and norm(p2d_trackpos() - p2d_track_ref_mm) > 5:
+    p2d_fail("The track is not where it stood during the calibration, and the PC does not know its direction: move it back or calibrate at two track positions")
+  end
+  mid = p2d_rpc.path_mid()
+  if get_list_length(mid) != 2:
+    p2d_fail("no path: process a plate scan first")
+  end
+  # the trackpos read once: it may flicker a whole mm between reads
+  global p2d_park_mm = p2d_track_for(mid[0])
+  if p2d_use_track and (p2d_park_mm < p2d_track_min_mm or p2d_park_mm > p2d_track_max_mm):
+    p2d_fail(str_cat(str_cat("The track would park at ", floor(p2d_park_mm + 0.5)), " mm, outside p2d_track_min_mm .. p2d_track_max_mm"))
+  end
+  n = p2d_rpc.n_waypoints(passes)
+  if n < 1:
+    p2d_fail("no path: process a plate scan first")
+  end
+  last = [0, 0, 1, 0, 0]
+  k = 0
+  while k < n:
+    rv = p2d_check_part(k, passes, last)
+    last = [rv[0], rv[1], rv[2], rv[3], rv[4]]
+    k = k + rv[5]
+  end
+  p2d_check_diagonal(n - 1, last[0], last[1], last[2], last[3], 1)
+  textmsg("plate2dxf: all waypoints reachable: ", n)
+end
+
+# Operator confirms the plan; No stops the program.
+def p2d_accept(result):
+  if p2d_auto_accept:
+    return True
+  end
+  if not request_boolean_from_primary_client(str_cat(result, " | See the plot on the PC screen. Sand this plate?")):
+    p2d_fail("plan not accepted")
+  end
+  return True
+end
+
+# ---------------------------------------------------------------------- sanding --
+
+# Stop safely: Mirka off, force mode off, tool straight up by p2d_safe_mm, then halt.
+# Away from the plate (travel, scan) it stops where it is: a lift there would be a move
+# nobody asked for. On or near the plate it lifts straight up in the table frame.
+def p2d_abort(msg):
+  if p2d_state == 0:
+    p2d_fail(msg)
+  end
+  p2d_set_state(3)
+  if p2d_sand:
+    p2d_tool_off()
+    end_force_mode()
+  end
+  base = p2d_pose_at(0, 0, 0, p2d_trackpos())
+  rel = pose_trans(pose_inv(base), get_actual_tcp_pose())
+  up = pose_trans(base, p[rel[0], rel[1], rel[2] - p2d_safe_mm / 1000, rel[3], rel[4], rel[5]])
+  movel(up, a=p2d_acc, v=p2d_travel_mm_s / 1000)
+  p2d_set_state(0)
+  p2d_fail(msg)
+end
+
+# Wait until the track stands at its target; a move started at speed_mm_s over
+# distance_mm may take p2d_track_margin_s longer, else p2d_abort.
+def p2d_track_wait(distance_mm, speed_mm_s):
+  limit = norm(distance_mm) / speed_mm_s + p2d_track_margin_s
+  waited = 0
+  while not p2d_track_ready():
+    if waited > limit:
+      p2d_abort(str_cat(str_cat("the track did not reach its target in time, it stands at ", p2d_trackpos()), " mm"))
+    end
+    sync()
+    waited = waited + get_steptime()
+  end
+end
+
+# Sand mode: a guarded move straight down from the landing end at p2d_contact_mm_s, until
+# the force sensor (zeroed in the air) reads p2d_contact_n; it may go down to
+# p2d_contact_extra_mm below the measured top, else the program lifts off and stops. Force
+# mode then starts from where the disc touched, so it never works far from its setpoint
+# (URSim stopped with C204A1 when force mode had pulled the tool 50 mm below it).
+p2d_descend_to = p[0, 0, 0, 0, 0, 0]
+p2d_descend_done = False
+
+thread p2d_descend():
+  movel(p2d_descend_to, a=p2d_acc, v=p2d_contact_mm_s / 1000)
+  global p2d_descend_done = True
+end
+
+def p2d_touching(z0):
+  if p2d_contact_sim_mm >= 0:
+    return z0 - p2d_tool_height() >= p2d_contact_sim_mm
+  end
+  f = get_tcp_force()
+  return norm([f[0], f[1], f[2]]) >= p2d_contact_n
+end
+
+def p2d_find_contact(x_mm, y_mm, t):
+  z0 = p2d_tool_height()
+  global p2d_descend_to = p2d_pose_at(x_mm, y_mm, p2d_top_mm - p2d_contact_extra_mm, t)
+  global p2d_descend_done = False
+  th = run p2d_descend()
+  hit = False
+  held = 0
+  t = 0
+  while not hit and not p2d_descend_done:
+    sync()
+    t = t + get_steptime()
+    if t > 0.2 and p2d_touching(z0):
+      held = held + 1
+    else:
+      held = 0
+    end
+    hit = held >= 3
+  end
+  kill th
+  stopl(1.0)
+  if not hit:
+    p2d_abort(str_cat(str_cat("No contact with the plate down to ", floor(p2d_contact_extra_mm + 0.5)), " mm below the measured top: check the height, scan again"))
+  end
+  global p2d_contact_h_mm = p2d_tool_height()
+  textmsg(str_cat(str_cat("plate2dxf: contact at ", floor(p2d_contact_h_mm - p2d_top_mm + 0.5)), " mm from the measured top"))
+end
+
+# Height of the tool above the table now, mm (the table plane at the current track position).
+def p2d_tool_height():
+  rel = pose_trans(pose_inv(p2d_pose_at(0, 0, 0, p2d_trackpos())), get_actual_tcp_pose())
+  return -rel[2] * 1000
+end
+
+# Above the landing start at travel height, then the diagonal landing onto (x, y).
+# Sand mode: the landing ends p2d_touch_mm above the measured top; the force sensor is zeroed,
+# the disc goes down until it touches (p2d_find_contact), force mode on the table z presses
+# with force_n, then the Mirka starts (force mode, 0.5 s, Mirka).
+# (ux, uy): direction of the path from (x, y), the landing comes in along it. The track goes
+# to its park position first. first: the first landing (MoveJ from wherever the arm is).
+def p2d_land(x_mm, y_mm, ux, uy, speed_mm_s, force_n, first):
+  x0 = x_mm - ux * p2d_land_run()
+  y0 = y_mm - uy * p2d_land_run()
+  t = p2d_park_mm
+  p2d_set_state(0)
+  d = t - p2d_trackpos()
+  moving = p2d_use_track and norm(d) > 0.5
+  if moving:
+    p2d_track_move(t, p2d_travel_mm_s)
+  end
+  above = p2d_pose_at(x0, y0, p2d_top_mm + p2d_safe_mm, t)
+  if first:
+    q = get_inverse_kin(above)
+    if p2d_sand_q_taught():
+      q = get_inverse_kin(above, qnear=p2d_sand_q)
+    end
+    movej(q, a=p2d_joint_acc, v=p2d_joint_speed)
+  else:
+    movel(above, a=p2d_acc, v=p2d_travel_mm_s / 1000)
+  end
+  if moving:
+    p2d_track_wait(d, p2d_travel_mm_s)
+  end
+  movel(p2d_pose_at(x0, y0, p2d_work_mm() + p2d_land_rise(), t), a=p2d_acc, v=p2d_travel_mm_s / 1000)
+  if p2d_sand:  # the disc in the air, standing still: zero the force sensor here
+    sleep(0.2)
+    zero_ftsensor()
+    sleep(0.2)
+  end
+  p2d_set_state(1)
+  movel(p2d_pose_at(x_mm, y_mm, p2d_work_mm(), t), a=p2d_acc, v=speed_mm_s / 1000)
+  if p2d_sand:
+    p2d_find_contact(x_mm, y_mm, t)
+    c = p2d_contact_mm_s / 1000
+    if p2d_spin_land:  # the spinning disc lands while it moves: up, back, Mirka on, diagonal
+      h = p2d_contact_h_mm
+      movel(p2d_pose_at(x_mm, y_mm, h + p2d_land_rise(), t), a=p2d_acc, v=speed_mm_s / 1000)
+      movel(p2d_pose_at(x0, y0, h + p2d_land_rise(), t), a=p2d_acc, v=speed_mm_s / 1000)
+      p2d_tool_on()
+      movel(p2d_pose_at(x_mm, y_mm, h, t), a=p2d_acc, v=speed_mm_s / 1000)
+      force_mode(p2d_table, [0, 0, 1, 0, 0, 0], [0, 0, force_n, 0, 0, 0], 2, [0.1, 0.1, c, 0.1, 0.1, 0.1])
+    else:
+      force_mode(p2d_table, [0, 0, 1, 0, 0, 0], [0, 0, force_n, 0, 0, 0], 2, [0.1, 0.1, c, 0.1, 0.1, 0.1])
+      sleep(0.5)
+      p2d_tool_on()
+    end
+  end
+  p2d_set_state(2)
+end
+
+# Sand mode: Mirka off, force mode off. Then the diagonal lift-off from (x, y) on along the
+# path's direction (ux, uy) and up to travel height. p2d_spin_lift: the Mirka stops at the
+# diagonal's top.
+def p2d_lift(x_mm, y_mm, ux, uy, speed_mm_s):
+  p2d_set_state(3)
+  spin = p2d_sand and p2d_spin_lift
+  if p2d_sand:
+    if not spin:
+      p2d_tool_off()
+    end
+    end_force_mode()
+  end
+  t = p2d_park_mm
+  x1 = x_mm + ux * p2d_land_run()
+  y1 = y_mm + uy * p2d_land_run()
+  movel(p2d_pose_at(x1, y1, p2d_work_mm() + p2d_land_rise(), t), a=p2d_acc, v=speed_mm_s / 1000)
+  if spin:
+    p2d_tool_off()
+  end
+  p2d_set_state(0)
+  movel(p2d_pose_at(x1, y1, p2d_top_mm + p2d_safe_mm, t), a=p2d_acc, v=p2d_travel_mm_s / 1000)
+end
+
+# Run one fetch of waypoints from k (design: coverage path). last = [x, y, ux, uy, on] as in
+# p2d_check_part; returned for the last waypoint, with the number fetched. A landing waypoint
+# lifts off from the one before (if any) and lands here; any other is a movep at one tool
+# speed, its blend taken from the PC (0 where the path ends, lifts off or turns round). The
+# loop between two movep only computes: the blends survive it (URScript manual 9.2).
+def p2d_run_part(k, passes, speed_mm_s, force_n, last):
+  rv = p2d_fetch_path(k, passes)
+  m = floor(get_list_length(rv) / 4 + 0.5)
+  if m < 1:
+    p2d_abort("The PC has no plan any more (a new scan was started, or the server restarted)")
+  end
+  v = speed_mm_s / 1000
+  h = p2d_row_mm()
+  i = 0
+  while i < m:
+    x = rv[4 * i]
+    y = rv[4 * i + 1]
+    if rv[4 * i + 3] == 0:
+      if last[4] == 1:
+        p2d_lift(last[0], last[1], last[2], last[3], speed_mm_s)
+      end
+      u = [1, 0]
+      if i + 1 < m:
+        u = p2d_dir(x, y, rv[4 * i + 4], rv[4 * i + 5])
+      end
+      p2d_land(x, y, u[0], u[1], speed_mm_s, force_n, last[4] == 0)
+      h = p2d_row_mm()
+      last = [x, y, u[0], u[1], 1]
+    else:
+      u = p2d_dir(last[0], last[1], x, y)
+      b = rv[4 * i + 2] / 1000
+      if b < 0.001:  # movep refuses a blend under 1 mm with a runtime error: stop there instead
+        b = 0
+      end
+      movep(p2d_pose_at(x, y, h, p2d_park_mm), a=p2d_acc, v=v, r=b)
+      last = [x, y, u[0], u[1], 1]
+    end
+    i = i + 1
+  end
+  return [last[0], last[1], last[2], last[3], last[4], m]
+end
+
+# Sand the path passes times (forward, backward, ...: the PC joins them), fetched a part at a
+# time where the arm stands still, then lift off.
+def p2d_sand_path(speed_mm_s, force_n, passes):
+  p2d_check_params(speed_mm_s, force_n, passes)
+  n = p2d_rpc.n_waypoints(passes)
+  if n < 1:
+    p2d_fail("no path: process a plate scan first")
+  end
+  last = [0, 0, 1, 0, 0]
+  k = 0
+  while k < n:
+    rv = p2d_run_part(k, passes, speed_mm_s, force_n, last)
+    last = [rv[0], rv[1], rv[2], rv[3], rv[4]]
+    k = k + rv[5]
+  end
+  p2d_lift(last[0], last[1], last[2], last[3], speed_mm_s)
+  textmsg("plate2dxf: sanded waypoints: ", n)
+end

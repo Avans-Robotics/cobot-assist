@@ -1,0 +1,68 @@
+# Hover test with the simulated camera: pendant dialogs and arm motion over a virtual plate.
+#
+# The PC runs: plate2dxf-scan-server --camera sim --sim-shape small --sim-top-mm 10 --method markers
+# The program: BeforeStart: Script (File) plate2dxf_sand.script
+#              Robot Program: Script (File) this file
+#
+# No tool settings needed: this test uses the bare flange as its TCP, whatever the installation
+# says. Saved programs set their own TCP when they start, so it does not carry over into them.
+# Park the arm with the flange pointing straight down, about 420 mm from the base axis, where
+# the middle of the plate should be. Everything then happens around that point: the 500 x 300 mm
+# virtual plate is centred under the flange with its long side across the arm, the rows run at
+# the parked height, travel is 80 mm higher. The flange never goes below the parked height.
+#
+# Set p2d_url on the PC, before copying the file to the robot.
+
+global p2d_url = "http://192.168.1.10:50000/RPC2"  # scan server on the PC
+
+set_tcp(p[0, 0, 0, 0, 0, 0])
+sleep(0.2)
+
+global p2d_sand = False
+global p2d_use_track = False
+global p2d_pot_mm = 0.0
+
+global p2d_test_start = get_actual_tcp_pose()
+global p2d_test_below = pose_trans(p2d_test_start, p[0, 0, 0.1, 0, 0, 0])
+if p2d_test_start[2] - p2d_test_below[2] < 0.0985:
+  p2d_fail("Point the flange straight down (within 10 deg), then start again")
+end
+
+global p2d_test_thickness = 10.0
+global p2d_test_speed = 50.0
+global p2d_test_force = 20.0
+global p2d_test_passes = 1
+if not p2d_auto_accept:
+  p2d_test_thickness = request_float_from_primary_client("Plate thickness (mm), enter 10")
+  p2d_test_speed = request_float_from_primary_client("Speed (mm/s), start with 50")
+  p2d_test_force = request_float_from_primary_client("Force (N), not used while hovering, enter 20")
+end
+
+# The plate top lies p2d_hover_mm below the parked flange: the path runs at the parked height.
+# The simulated plate spans x 55..555 and y 55..355 mm in the table frame; its x axis runs across
+# the arm, its z axis points down.
+global p2d_test_turn = p[p2d_test_start[0], p2d_test_start[1], p2d_test_start[2] - (p2d_test_thickness + p2d_hover_mm) / 1000, 0, 0, atan2(p2d_test_start[1], p2d_test_start[0]) + 1.5707963268]
+global p2d_table = pose_trans(p2d_test_turn, pose_trans(p[0, 0, 0, 3.14159265359, 0, 0], p[-0.305, -0.205, 0, 0, 0, 0]))
+p2d_keep_wrist()
+p2d_check_params(p2d_test_speed, p2d_test_force, p2d_test_passes)
+
+# One view covers the small plate, and the camera is simulated: the arm stays put.
+p2d_begin("calib")
+p2d_capture("pose_00")
+global p2d_test_result = p2d_process(p2d_test_thickness)
+p2d_begin("empty")
+p2d_capture("pose_00")
+p2d_test_result = p2d_process(p2d_test_thickness)
+p2d_begin("plate")
+p2d_capture("pose_00")
+p2d_test_result = p2d_process(p2d_test_thickness)
+
+p2d_check_path(p2d_test_speed, p2d_test_force, p2d_test_passes)
+p2d_accept(p2d_test_result)
+# Straight up to travel height first: the first move of the path is a MoveJ, whose path is not a
+# straight line, and it now starts and ends at that height.
+movel(pose_trans(p[0, 0, p2d_safe_mm / 1000 - p2d_hover_mm / 1000, 0, 0, 0], p2d_test_start), a=0.5, v=0.1)
+p2d_sand_path(p2d_test_speed, p2d_test_force, p2d_test_passes)
+textmsg("plate2dxf: done")
+popup("Hover test finished", "plate2dxf", blocking=False)
+halt  # one run, also when "Program loops forever" is ticked

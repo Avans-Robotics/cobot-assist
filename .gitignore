@@ -1,0 +1,28 @@
+# Local agent/editor config
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime capture/output artifacts (keep the directory, not its contents)
+data/*
+!data/.gitkeep
+
+# Local notes, and site photos, robot backups and programs: never in the public repo
+AGENT_LOG.md
+CLAUDE.md
+docs/reference/
+private/
+*.rar
+*.urp
+*.installation
